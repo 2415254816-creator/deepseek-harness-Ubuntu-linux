@@ -1,0 +1,65 @@
+{
+  "name": "dsh-plugin-linux-computer-use",
+  "version": "0.8.1",
+  "description": "Computer Use for a Wayland Linux desktop in DeepSeek Harness: screenshots, UI tree, pointer and keyboard input, clipboard and settings bridged as mcp__linux__* tools. Bundled for Linux parity (MIT, upstream BeiningCheng/dsh-plugin-linux-computer-use 0.8.1).",
+  "type": "module",
+  "license": "MIT",
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "computer-use",
+    "desktop-automation",
+    "mcp",
+    "wayland",
+    "gnome",
+    "at-spi",
+    "uinput",
+    "ubuntu",
+    "ubuntu-24-04",
+    "linux-desktop",
+    "screenshot",
+    "accessibility"
+  ],
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs",
+    "icon.svg",
+    "server/*.py",
+    "linux-computer-use-prep.sh",
+    "README.md",
+    "LICENSE",
+    "CHANGELOG.md"
+  ],
+  "scripts": {
+    "selftest": "python3 -u server/linux_desktop_mcp.py --selftest",
+    "status": "python3 -u server/linux_desktop_mcp.py --status"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/BeiningCheng/dsh-plugin-linux-computer-use.git"
+  },
+  "homepage": "https://github.com/BeiningCheng/dsh-plugin-linux-computer-use#readme",
+  "bugs": {
+    "url": "https://github.com/BeiningCheng/dsh-plugin-linux-computer-use/issues"
+  },
+  "author": "Beining Cheng",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml",
+      "platforms": [
+        "linux"
+      ]
+    }
+  }
+}

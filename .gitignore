@@ -1,0 +1,18 @@
+# Release binaries are attached to GitHub Releases, not committed.
+*.deb
+*.rpm
+*.AppImage
+*.snap
+*.iso
+*.tar.gz
+*.zip
+*.7z
+
+# Local / private data
+.env
+*.log
+.DS_Store
+node_modules/
+auto-updater.local.conf
+*.crash
+*.core

@@ -1,0 +1,7 @@
+# Copy to /etc/deepseek-harness/auto-updater.local.conf (mode 0644) to override auto-detection.
+# Leave unset fields out to let updater-env.sh auto-detect them.
+BUILD_USER="<your-user>"
+# REPO_DIR="/home/<your-user>/.local/share/deepseek-harness/source"
+# DEB_OUTPUT_DIR="/home/<your-user>/.local/share/deepseek-harness/packages"
+# TRACK_CHANNEL="release"   # release = official dsh-v* tag; master = upstream master
+# INSTALL_MODE="defer"      # defer | immediate

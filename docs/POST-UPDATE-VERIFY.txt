@@ -1,0 +1,41 @@
+=== Post-update verification 2026-12-15T14:23:40+08:00 ===
+--- installed package ---
+deepseek-harness 0.3.0~rc.2+git20261215.061031.6cd7b9d install ok installed
+--- build-info ---
+{
+  "version": "0.3.0-rc.2",
+  "debVersion": "0.3.0~rc.2+git20261215.061031.6cd7b9d",
+  "commit": "6cd7b9db079a602d17db286174f1108e8825dec6",
+  "shortCommit": "6cd7b9d",
+  "tag": "dsh-v0.3.0-rc.2",
+  "upstreamCommit": "3c8592f5417a5cb74e52832ac656260f3a3b58ee",
+  "upstreamTag": "dsh-v0.3.0-rc.2",
+  "channel": "release",
+  "builtAt": "2026-12-15T06:15:27Z"
+}
+
+--- pending files ---
+total 8
+drwxr-xr-x  2 root root 4096 Dec 15 14:20 .
+drwxr-xr-x 78 root root 4096 Dec 15 11:29 ..
+--- running desktop app ---
+main_pid=222216
+    PID    PPID                  STARTED COMMAND
+ 222216  222213 二 12月 15 14:20:32 2026 /opt/DeepSeek Harness/deepseek-harness --updated
+cmdline: /opt/DeepSeek Harness/deepseek-harness --updated 
+fd9: socket:[2289378]
+--- lock file ---
+-rw-r--r-- 1 root root 0 Dec 15 14:20 /tmp/deepseek-harness-auto-updater.lock
+lock holders: none
+LOCK_FREE_OK
+LOCK_ACQUIRABLE=yes
+--- subsequent dsh-updater apply-now (no pending; should report already up-to-date, not '另一个任务正在运行') ---
+apply_now_exit=0
+[2026-12-15 14:24:08] [dsh-updater] 正在检查官方 GitHub 仓库更新 (channel=release, url=https://github.com/deepseek-ai/deepseek-harness.git)...
+[2026-12-15 14:24:09] [dsh-updater] 探测结果: Installed version 0.3.0-rc.2 (3c8592f541) is already at or newer than latest release dsh-v0.3.0-rc.2
+[2026-12-15 14:24:09] [dsh-updater] 当前系统安装的 DeepSeek Harness 已是最新版本，无需重新编译。
+--- crash reports ---
+no deepseek crash reports
+--- ydotoold ---
+inactive
+=== END ===

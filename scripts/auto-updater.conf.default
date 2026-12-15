@@ -1,0 +1,30 @@
+# DeepSeek Harness 自动下载编译更新系统配置文件
+# 修改后无需重启，下次定时检查或执行 dsh-updater 时自动生效。
+# 本文件是可移植默认值；机器专有覆盖可写入 /etc/deepseek-harness/auto-updater.local.conf（不随包升级覆盖）。
+
+# 执行源码拉取与编译的本机普通用户（留空自动探测：sudo/logname 调用者 → 第一个普通用户）
+# 复用该用户的 Node/pnpm/编译器环境；若系统无 node/pnpm，会自动使用应用内置运行时。
+BUILD_USER=""
+
+# 本地官方源码 Git 仓库路径（留空 = ${BUILD_USER 家目录}/.local/share/deepseek-harness/source；不存在时自动克隆）
+REPO_DIR=""
+
+# 编译产出的 .deb 安装包归档目录（留空 = ${BUILD_USER 家目录}/.local/share/deepseek-harness/packages）
+DEB_OUTPUT_DIR=""
+
+# 官方上游 GitHub 仓库地址
+UPSTREAM_URL="https://github.com/deepseek-ai/deepseek-harness.git"
+
+# 版本跟踪通道默认值（桌面端设置页的“更新通道”选择优先）：
+#   release - 跟踪官方发布的所有新版本标签 dsh-v*（含正式版、rc、beta、alpha，推荐）
+#   master  - 跟踪官方 master 主干分支的每一次最新提交（第一时间获取最新合并功能）
+#   桌面端映射：稳定版 → release；开发版/每夜版 → master
+TRACK_CHANNEL="release"
+
+# 当桌面端正在运行时的安装策略：
+#   defer     - 后台完成下载与编译打包，待桌面端关闭后自动安装，避免打断正在运行的任务（推荐）
+#   immediate - 编译打包完成后立即安装覆盖
+INSTALL_MODE="defer"
+
+# 归档目录最多保留的历史 .deb 安装包数量
+KEEP_DEB_COUNT="3"

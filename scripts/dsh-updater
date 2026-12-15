@@ -1,0 +1,135 @@
+#!/usr/bin/env bash
+# DeepSeek Harness 自动编译更新系统命令行管理工具 (dsh-updater)
+set -euo pipefail
+
+UPDATER_DIR="/usr/lib/deepseek-harness"
+SELF_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+if [ ! -d "$UPDATER_DIR" ] && [ -f "$SELF_DIR/auto-updater.sh" ]; then
+  UPDATER_DIR="$SELF_DIR"
+fi
+
+ENV_SELF_DIR="$UPDATER_DIR"
+if [ -f "$UPDATER_DIR/updater-env.sh" ]; then
+  # shellcheck disable=SC1091
+  source "$UPDATER_DIR/updater-env.sh"
+else
+  echo "[dsh-updater] 缺少共享环境脚本 updater-env.sh" >&2
+  exit 1
+fi
+trap 'dsh_cleanup_toolchain_shims' EXIT
+
+export PATH="$BUILD_HOME/.local/bin:$BUILD_HOME/.local/opt/node/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+dsh_prepare_toolchain_shims
+
+usage() {
+  cat <<'EOF'
+用法: dsh-updater <命令> [选项]
+
+DeepSeek Harness 官方源码自动追踪、编译打包与系统升级管理工具
+
+命令:
+  status                    查看当前已安装版本、定时服务状态、跟踪通道与历史 .deb 包
+  check [--channel <ch>]    联网检查官方 GitHub 是否有新版本可编译更新
+  update [选项]             立即检查并自动拉取源码、编译、打包 .deb 并安装更新
+    --force                 即使版本号相同也强制重新编译并重装最新包
+    --apply-now             若桌面端正在运行，平滑关闭并立即完成安装（不延迟）
+    --channel <release|master>  临时指定本次构建通道
+  apply-now                 立即应用后台已编译完成的待安装更新包
+  channel [release|master]  查看或永久切换自动更新跟踪通道（需 sudo）
+  log [-f]                  查看自动更新与后台编译日志（加 -f 实时跟踪）
+  help                      显示本帮助说明
+EOF
+}
+
+cmd="${1:-status}"
+shift || true
+
+case "$cmd" in
+  status)
+    echo "=== DeepSeek Harness 系统安装状态 ==="
+    if [ -f "/opt/DeepSeek Harness/build-info.json" ]; then
+      cat "/opt/DeepSeek Harness/build-info.json"
+    else
+      dpkg -l deepseek-harness 2>/dev/null || echo "尚未安装 deepseek-harness .deb 软件包"
+    fi
+    echo ""
+    echo "=== 自动更新配置 ($CONF_FILE) ==="
+    echo "  构建用户 (BUILD_USER): $BUILD_USER"
+    echo "  源码仓库 (REPO_DIR): $REPO_DIR"
+    echo "  跟踪通道 (TRACK_CHANNEL): $TRACK_CHANNEL (CLI 默认)"
+    UI_CHANNEL_EFFECTIVE="$(dsh_read_desktop_channel || true)"
+    if [ -n "$UI_CHANNEL_EFFECTIVE" ]; then
+      echo "  桌面端更新通道: 已选择（实际跟踪 $UI_CHANNEL_EFFECTIVE）"
+    fi
+    echo "  运行期策略 (INSTALL_MODE): $INSTALL_MODE"
+    echo "  安装包归档 (DEB_OUTPUT_DIR): $DEB_OUTPUT_DIR"
+    if [ -f "/var/lib/deepseek-harness/pending-deb.txt" ]; then
+      echo "  待安装队列: $(cat /var/lib/deepseek-harness/pending-deb.txt)"
+    else
+      echo "  待安装队列: 无"
+    fi
+    echo ""
+    echo "=== Systemd 自动巡检定时器状态 ==="
+    systemctl status deepseek-harness-updater.timer --no-pager 2>/dev/null | head -n 12 || echo "定时器尚未激活"
+    echo ""
+    echo "=== 本地归档 .deb 安装包 ==="
+    ls -lh "$DEB_OUTPUT_DIR"/deepseek-harness*.deb 2>/dev/null || echo "暂无归档包"
+    ;;
+
+  check)
+    exec "$UPDATER_DIR/auto-updater.sh" --check-only "$@"
+    ;;
+
+  update|run)
+    if [ "$(id -u)" -ne 0 ]; then
+      exec sudo "$0" update "$@"
+    fi
+    exec "$UPDATER_DIR/auto-updater.sh" "$@"
+    ;;
+
+  apply-now)
+    if [ "$(id -u)" -ne 0 ]; then
+      exec sudo "$0" apply-now
+    fi
+    exec "$UPDATER_DIR/auto-updater.sh" --apply-now
+    ;;
+
+  channel)
+    if [ $# -eq 0 ]; then
+      echo "当前自动更新跟踪通道: $TRACK_CHANNEL (配置文件: $CONF_FILE)"
+      exit 0
+    fi
+    NEW_CH="$1"
+    if [ "$NEW_CH" != "release" ] && [ "$NEW_CH" != "master" ]; then
+      echo "错误: 通道仅支持 'release'（官方发布标签）或 'master'（主干最新提交）" >&2
+      exit 2
+    fi
+    if [ "$(id -u)" -ne 0 ]; then
+      exec sudo "$0" channel "$NEW_CH"
+    fi
+    sed -i -E "s|^TRACK_CHANNEL=.*|TRACK_CHANNEL=\"${NEW_CH}\"|" "$CONF_FILE"
+    dsh_write_desktop_channel "$NEW_CH"
+    echo "已将自动更新跟踪通道切换为: $NEW_CH（桌面端设置页的更新通道已同步）"
+    ;;
+
+  log|logs)
+    LOG_FILE="/var/log/deepseek-harness-updater.log"
+    if [ "${1:-}" = "-f" ]; then
+      exec tail -n 80 -f "$LOG_FILE"
+    elif [ -f "$LOG_FILE" ]; then
+      tail -n 80 "$LOG_FILE"
+    else
+      journalctl -u deepseek-harness-updater.service -n 80 --no-pager
+    fi
+    ;;
+
+  -h|--help|help)
+    usage
+    ;;
+
+  *)
+    echo "未知命令: $cmd" >&2
+    usage >&2
+    exit 2
+    ;;
+esac

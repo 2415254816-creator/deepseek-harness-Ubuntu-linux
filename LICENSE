@@ -1,6 +1,6 @@
 MIT License
 
-Copyright (c) 2026 琦恩三九
+Copyright (c) 2026 琦恩三九 and DeepSeek Harness Linux packaging contributors
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -19,3 +19,12 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+---
+
+Note: This repository packages and patches DeepSeek Harness, which is
+Copyright (c) 2026 DeepSeek and licensed under the MIT License
+(https://github.com/deepseek-ai/deepseek-harness). The vendored
+dsh-plugin-linux-computer-use is Copyright (c) 2026 its contributors and
+licensed under the MIT License (see scripts/linux-cua-plugin/LICENSE).
+See NOTICE.md for full attribution and trademark disclaimers.

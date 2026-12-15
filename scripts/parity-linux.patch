@@ -1,0 +1,683 @@
+diff --git a/apps/desktop/scripts/electron-builder-config.mjs b/apps/desktop/scripts/electron-builder-config.mjs
+index 8061e5493e..5836b27ee7 100644
+--- a/apps/desktop/scripts/electron-builder-config.mjs
++++ b/apps/desktop/scripts/electron-builder-config.mjs
+@@ -120,6 +120,9 @@ export function createElectronBuilderConfig(
+     protocols: [{ name: 'DeepSeek Harness', schemes: ['dsh'] }],
+     extraMetadata: {
+       dshDesktopAppId: appId,
++      // Electron sets the Linux Wayland app_id / X11 WM_CLASS from this value;
++      // it must match our installed deepseek-harness.desktop launcher and icon.
++      desktopName: 'deepseek-harness.desktop',
+       dshDesktopUpdateChannel: update?.channel ?? resolveDesktopUpdateChannel(env),
+       ...(policy === undefined ? {} : { dshMandatoryUpdatePolicy: policy }),
+       ...buildVersion === productVersion ? {} : { version: buildVersion },
+diff --git a/apps/desktop/scripts/pack-local-packages.ts b/apps/desktop/scripts/pack-local-packages.ts
+index 79136479f0..ff4bfbe824 100644
+--- a/apps/desktop/scripts/pack-local-packages.ts
++++ b/apps/desktop/scripts/pack-local-packages.ts
+@@ -18,7 +18,10 @@ async function main(): Promise<void> {
+   if (values.out === undefined) throw new Error('desktop local pack: --out must name the package staging directory')
+   const concurrency = parsePackConcurrency(values.concurrency)
+   const root = process.cwd()
+-  const environment = resolveClientBuildEnvironment(repositoryClientBuildEnvironment(root), 'local')
++  // Matching the client profile used by package-target keeps local unsigned
++  // builds able to opt into the official branding profile.
++  const profile = process.env.DSH_DESKTOP_OFFICIAL_CLIENT_PROFILE === '1' ? 'official' : 'local'
++  const environment = resolveClientBuildEnvironment(repositoryClientBuildEnvironment(root), profile)
+   readClientBuildRecord(root, environment)
+   const destination = resolve(root, values.out)
+   const packed = await packFamilyMembers(root, releaseFamily('dsh'), destination, concurrency)
+diff --git a/apps/desktop/scripts/package-target.ts b/apps/desktop/scripts/package-target.ts
+index 0142f9d745..97648072e9 100644
+--- a/apps/desktop/scripts/package-target.ts
++++ b/apps/desktop/scripts/package-target.ts
+@@ -484,7 +484,12 @@ export async function packageTarget(
+         { cwd: APP_ROOT, env: electronBuilderEnv, timeoutMs: 60_000 })
+     })
+   }
+-  await execute(invocation.unsigned ? ['run', 'build', '--profile', 'local'] : ['run', 'build:official'], buildEnv, REPOSITORY_ROOT)
++  // Local Linux builds can opt into the official client branding profile while
++  // keeping an unsigned package, matching the shipped Windows/macOS UI.
++  const officialClientProfile = invocation.unsigned && environment.DSH_DESKTOP_OFFICIAL_CLIENT_PROFILE === '1'
++  await execute(invocation.unsigned
++    ? ['run', 'build', '--profile', officialClientProfile ? 'official' : 'local']
++    : ['run', 'build:official'], buildEnv, REPOSITORY_ROOT)
+   if (target.platform === 'darwin' || target.platform === 'win32') await execute(['run', 'build:native', '--arch', target.arch], buildEnv)
+   let preparationFailure: { error: unknown } | undefined
+   const executePreparation = async (args: readonly string[], env: NodeJS.ProcessEnv, cwd?: string): Promise<void> => {
+diff --git a/apps/desktop/src/command-management.ts b/apps/desktop/src/command-management.ts
+index 34c7848dfb..493dc20ec0 100644
+--- a/apps/desktop/src/command-management.ts
++++ b/apps/desktop/src/command-management.ts
+@@ -171,7 +171,9 @@ export class DesktopCommandManager {
+ 
+   private async inspect(): Promise<CommandState> {
+     const state = await this.worker('inspect')
+-    if (process.platform !== 'darwin') return state
++    // Windows reports its PATH selection from the worker; macOS and Linux read
++    // the login shell's `command -v dsh` so a shadowing command stays visible.
++    if (process.platform === 'win32') return state
+     try {
+       return { ...state, ...await shellCommand() }
+     } catch {
+diff --git a/apps/desktop/src/command-manager-entry.ts b/apps/desktop/src/command-manager-entry.ts
+index edfd61c217..72a00ccc20 100644
+--- a/apps/desktop/src/command-manager-entry.ts
++++ b/apps/desktop/src/command-manager-entry.ts
+@@ -1,6 +1,7 @@
+ /** Private command-management worker; macOS mutation targets are fixed before elevation. */
+ 
+ import { spawn } from 'node:child_process'
++import { homedir } from 'node:os'
+ import { dirname, join, resolve } from 'node:path'
+ import { fileURLToPath } from 'node:url'
+ import { CommandInstallationError, inspectFileCommand, installFileCommand, removeFileCommand } from './command-installation.ts'
+@@ -33,8 +34,15 @@ try {
+     })
+     child.stdin.end(JSON.stringify({ operation, expected, directory: join(resources, 'runtime', 'cli', 'bin') }))
+     process.exitCode = await exited ?? 1
++  } else if (process.platform === 'linux') {
++    // Linux installs a user-owned launcher under ~/.local/bin, matching the
++    // per-user command registration Windows performs in the user's PATH.
++    const options = { destination: join(homedir(), '.local', 'bin', 'dsh'), launcher: join(resources, 'runtime', 'cli', 'bin', 'dsh'), linkHelper: '' }
++    const state = operation === 'inspect' ? await inspectFileCommand(options)
++      : operation === 'install' ? await installFileCommand(options, fingerprint) : await removeFileCommand(options, fingerprint)
++    process.stdout.write(JSON.stringify({ ok: true, state }) + '\n')
+   } else {
+-    throw new CommandInstallationError('EUNSUPPORTED', 'Command installation is supported on macOS and Windows.')
++    throw new CommandInstallationError('EUNSUPPORTED', 'Command installation is supported on macOS, Windows, and Linux.')
+   }
+ } catch (error) {
+   // osascript preserves stdout only when the command exits successfully; the response owns operation failures.
+diff --git a/apps/desktop/src/main.ts b/apps/desktop/src/main.ts
+index ede9ee2cb1..82c642fd8c 100644
+--- a/apps/desktop/src/main.ts
++++ b/apps/desktop/src/main.ts
+@@ -7,9 +7,12 @@ import { DesktopUpdateSettings, type DesktopUpdateConfigVersion } from './update
+ import { isDesktopUpdateChannel } from './settings-file.ts'
+ import type { ProductEventMap, ProductEvent } from '@deepseek-ai/dsh-client-product-analytics/types'
+ import { WINDOWS_TITLEBAR_HEIGHT } from './windows-layout.ts'
++import { execFile } from 'node:child_process'
++import { existsSync } from 'node:fs'
+ import { access, readFile, writeFile } from 'node:fs/promises'
+ import { join } from 'node:path'
+ import { fileURLToPath } from 'node:url'
++import { promisify } from 'node:util'
+ import {
+   app,
+   BrowserWindow,
+@@ -272,12 +275,23 @@ function createWindow(preload: string, show = false, primary = false): BrowserWi
+     minWidth: 520,
+     minHeight: 600,
+     show,
+-    ...(process.platform === 'win32' && primary ? {
++    // Linux uses the same hidden-caption layout as Windows so the desktop UI matches it.
++    ...((process.platform === 'win32' || process.platform === 'linux') && primary ? {
+       backgroundColor: chromeFallbackFill(),
+       titleBarStyle: 'hidden' as const,
+       titleBarOverlay: { height: WINDOWS_TITLEBAR_HEIGHT, color: chromeFallbackFill(),
+         symbolColor: nativeTheme.shouldUseDarkColors ? '#f9fafb' : '#0f1115' },
+     } : {}),
++    // Windows takes the window/taskbar icon from the executable; give Linux the same whale icon.
++    // Electron 44's X11 `_NET_WM_ICON` path drops oversized images, so hand it a 64px copy.
++    ...(process.platform === 'linux' ? {
++      icon: (() => {
++        const source = app.isPackaged
++          ? join(process.resourcesPath, 'icon.png') : join(app.getAppPath(), 'resources', 'icon.png')
++        const image = nativeImage.createFromPath(source)
++        return image.isEmpty() ? source : image.resize({ width: 64, height: 64 })
++      })(),
++    } : {}),
+     // hiddenInset places traffic lights inside the sidebar; sidebar vibrancy
+     // needs a transparent window background to show through the page.
+     ...(process.platform === 'darwin' ? {
+@@ -306,7 +320,7 @@ function createWindow(preload: string, show = false, primary = false): BrowserWi
+     if (['http:', 'https:'].includes(new URL(url).protocol)) void shell.openExternal(url)
+     return { action: 'deny' }
+   })
+-  if (process.platform === 'darwin' || process.platform === 'win32') {
++  if (process.platform === 'darwin' || process.platform === 'win32' || process.platform === 'linux') {
+     // Fullscreen hides native window controls; overlays drop their caption clearance.
+     const sendFullscreen = (): void => {
+       if (!window.isDestroyed()) window.webContents.send(DESKTOP_IPC.windowFullscreen, window.isFullScreen())
+@@ -317,7 +331,7 @@ function createWindow(preload: string, show = false, primary = false): BrowserWi
+     // current state so a fullscreen reload does not fall back to windowed CSS.
+     window.webContents.on('did-finish-load', sendFullscreen)
+   }
+-  if (process.platform === 'win32' && primary) {
++  if ((process.platform === 'win32' || process.platform === 'linux') && primary) {
+     const updateBackground = (): void => {
+       if (!window.isDestroyed()) window.setBackgroundColor(chromeFallbackFill())
+     }
+@@ -367,7 +381,7 @@ function createWindow(preload: string, show = false, primary = false): BrowserWi
+       const messages = currentDesktopLocale().messages
+       Menu.buildFromTemplate(items.map(item => ({
+         ...item,
+-        ...(process.platform === 'win32' && item.role !== undefined && item.role in messages
++        ...((process.platform === 'win32' || process.platform === 'linux') && item.role !== undefined && item.role in messages
+           ? { label: messages[item.role as keyof typeof messages] } : {}),
+         accelerator: '',
+       }))).popup({ window })
+@@ -436,13 +450,23 @@ async function main(): Promise<void> {
+   }
+   let enteredWorkspace = false
+   // NSIS passes --updated when it launches the application after installation.
+-  let raiseAfterUpdate = process.platform === 'win32' && process.argv.includes('--updated')
++  let raiseAfterUpdate = (process.platform === 'win32' || process.platform === 'linux') && process.argv.includes('--updated')
+   let shellInstallerOwnsQuit = false
+   let requireCleanStop = false
+   let updateStoppedHost = false
+   let updateStopFailure: DesktopHostUncleanExitError | undefined
++  // Linux packages built with the self-hosted auto-build updater have no
++  // electron-updater feed; their update checks run dsh-updater instead so the
++  // caption menu, settings page, and sidebar indicator report the real status.
++  const linuxAutoUpdater = process.platform === 'linux'
++    && !existsSync(join(process.resourcesPath, 'app-update.yml'))
++    && existsSync('/usr/bin/dsh-updater')
+   let updateState: DesktopUpdateState = { phase: 'idle' }
+   let channelState: DesktopChannelState | undefined
++  // Map the desktop channel selector onto the self-hosted source tracker:
++  // stable -> release tags; develop/nightly -> master head.
++  const linuxTrackChannel = (): 'release' | 'master' =>
++    channelState?.channel === 'develop' || channelState?.channel === 'nightly' ? 'master' : 'release'
+   const updatePresentation = (state: DesktopUpdateState) => ({ ...presentDesktopUpdate(state),
+     ...(channelState?.error === undefined ? {} : { configurationError: channelState.error }) })
+   const systemLanguages = app.getPreferredSystemLanguages()
+@@ -809,7 +833,7 @@ async function main(): Promise<void> {
+     channelState = state
+     for (const window of BrowserWindow.getAllWindows()) {
+       window.webContents.send(DESKTOP_IPC.updatesChannelChanged, state)
+-      window.webContents.send(DESKTOP_IPC.updatesPresentation, updatePresentation(updates.state))
++      window.webContents.send(DESKTOP_IPC.updatesPresentation, updatePresentation(linuxAutoUpdater ? updateState : updates.state))
+     }
+     return state
+   }
+@@ -856,8 +880,11 @@ async function main(): Promise<void> {
+ 
+   installDesktopDirectoryPicker(() => mainWindow)
+   installMicrophonePermissions(session.defaultSession, () => mainWindow?.webContents)
++  // Linux uses the Windows shortcut runtime so shortcuts, chords, keycaps, and
++  // priority over terminals/modals match the Windows desktop build.
++  const shortcutPlatform = process.platform === 'darwin' ? 'macos' : 'windows'
+   const shortcuts = installDesktopShortcuts(() => mainWindow, app.getPath('userData'),
+-    process.platform === 'darwin' ? 'macos' : process.platform === 'win32' ? 'windows' : 'linux', () => { refreshApplicationMenu() }, window => updateOverlays.input(window))
++    shortcutPlatform, () => { refreshApplicationMenu() }, window => updateOverlays.input(window))
+   app.on('will-quit', () => { shortcuts.dispose() })
+ 
+   ipcMain.handle(DESKTOP_IPC.boot, async (event) => {
+@@ -958,6 +985,29 @@ async function main(): Promise<void> {
+     if (channel === 'nightly' && !channelState.unlocked && !unlock) {
+       throw new Error('desktop update: nightly requires explicit confirmation')
+     }
++    if (linuxAutoUpdater) {
++      if (channel === channelState.channel && channelState.error === undefined) {
++        return { kind: 'unchanged', state: publishChannel({ ...channelState }) }
++      }
++      channelRequests++
++      publishChannel({ ...channelState, changing: true })
++      try {
++        const unlocked = channelState.unlocked === true || unlock
++        await channelSettings.save(channel, unlocked)
++        configVersion = '1'
++        return {
++          kind: 'applied',
++          state: publishChannel({ channel, unlocked, changing: --channelRequests > 0 }),
++        }
++      } catch (error) {
++        console.error('desktop update: linux channel change failed', error)
++        return {
++          kind: 'failed',
++          state: publishChannel({ ...channelState, changing: --channelRequests > 0 }),
++          reason: channelSaveFailure(error),
++        }
++      }
++    }
+     channelRequests++
+     publishChannel({ ...channelState, changing: true })
+     try {
+@@ -1007,7 +1057,7 @@ async function main(): Promise<void> {
+   })
+   ipcMain.handle(DESKTOP_IPC.updatesStatus, (event) => {
+     assertProductSender(event)
+-    return updatePresentation(updates.state)
++    return updatePresentation(linuxAutoUpdater ? updateState : updates.state)
+   })
+   ipcMain.handle(DESKTOP_IPC.deviceInfo, (event) => {
+     assertProductSender(event)
+@@ -1090,8 +1140,81 @@ async function main(): Promise<void> {
+ 
+   let promptOperation: Promise<void> | undefined
+   let policyAuthenticationQueued = false
++  let linuxCheckOperation: Promise<Record<string, unknown>> | undefined
++  const runLinuxUpdateCheck = (): Promise<Record<string, unknown>> => {
++    linuxCheckOperation ??= (async () => {
++      publishUpdate({ phase: 'checking' })
++      try {
++        const { stdout } = await promisify(execFile)('/usr/bin/dsh-updater',
++          ['check', '--channel', linuxTrackChannel()], { timeout: 45000, maxBuffer: 1024 * 1024 })
++        return JSON.parse(stdout) as Record<string, unknown>
++      } finally {
++        linuxCheckOperation = undefined
++      }
++    })()
++    return linuxCheckOperation
++  }
++  const linuxBackgroundCheck = async (): Promise<void> => {
++    try {
++      const status = await runLinuxUpdateCheck()
++      if (quitting) return
++      const raw = status.targetTag ?? status.targetRef ?? status.targetVersion ?? ''
++      const target = String(raw).replace(/^dsh-v/u, '').replace(/^origin\//u, '')
++      if (status.updateAvailable === true) {
++        publishUpdate({ phase: 'available', ...(target.length > 0 ? { version: target } : {}) })
++      } else if (updateState.phase === 'checking') {
++        publishUpdate({ phase: 'idle' })
++      }
++    } catch (error) {
++      if (updateState.phase === 'checking') publishUpdate({ phase: 'idle' })
++      console.warn('desktop update: linux background check failed', error)
++    }
++  }
++  const checkLinuxUpdate = async (): Promise<void> => {
++    const messages = currentDesktopLocale().messages
++    const zh = currentDesktopLocale().id === 'zh-CN'
++    let status: Record<string, unknown>
++    try {
++      status = await runLinuxUpdateCheck()
++    } catch (error) {
++      publishUpdate({ phase: 'error', failedOperation: 'check', message: error instanceof Error ? error.message : String(error) })
++      await ordinaryMessageBox({ type: 'error', title: messages.updateCheckTitle, message: messages.updateCheckFailed,
++        detail: error instanceof Error ? error.message : String(error), buttons: [messages.updateAcknowledge], cancelId: 0 })
++      return
++    }
++    const installed = typeof status.installedVersion === 'string' && status.installedVersion.length > 0
++      ? status.installedVersion : app.getVersion()
++    const rawTarget = status.targetTag ?? status.targetRef ?? status.targetVersion ?? ''
++    const target = String(rawTarget).replace(/^dsh-v/u, '').replace(/^origin\//u, '')
++    console.info('desktop update: linux check via dsh-updater', {
++      installed,
++      channel: linuxTrackChannel(),
++      updateAvailable: status.updateAvailable === true,
++      target: status.targetTag ?? status.targetRef ?? status.targetVersion ?? null,
++    })
++    if (status.updateAvailable === true) {
++      publishUpdate({ phase: 'available', ...(target.length > 0 ? { version: target } : {}) })
++      await ordinaryMessageBox({ type: 'info', title: messages.updateCheckTitle,
++        message: formatDesktopMessage(messages.updateAvailable, { version: target }),
++        detail: zh
++          ? '本机 Linux 版由后台自动编译更新服务（dsh-updater）管理：关闭应用后会安装已就绪的新版本，或运行 sudo dsh-updater update --apply-now 立即更新。'
++          : 'This Linux build is updated by the local auto-build updater (dsh-updater): quitting the app installs a prepared version, or run sudo dsh-updater update --apply-now to update now.',
++        buttons: [messages.updateAcknowledge], cancelId: 0 })
++      return
++    }
++    publishUpdate({ phase: 'idle' })
++    await ordinaryMessageBox({ type: 'info', title: messages.updateCheckTitle, message: messages.updateCurrent,
++      detail: formatDesktopMessage(messages.updateCurrentDetail, { version: installed })
++        + (typeof status.reason === 'string' && status.reason.length > 0 ? `\n\n${status.reason}` : ''),
++      buttons: [messages.updateAcknowledge], cancelId: 0 })
++  }
+   /** Present check results only while their captured channel revision remains current. */
+   const openUpdatePrompt = (manual = false): Promise<void> => {
++    // Both the caption menu (manual) and the renderer's update entry point open this prompt.
++    if (linuxAutoUpdater) {
++      promptOperation ??= checkLinuxUpdate().finally(() => { promptOperation = undefined })
++      return promptOperation
++    }
+     if (channelState?.error !== undefined) {
+       return showConfigurationError()
+     }
+@@ -1232,7 +1355,10 @@ async function main(): Promise<void> {
+ 
+   const automaticCheck = (): void => {
+     if (!quitting) void mandatoryPolicy?.check('foreground-or-resume').catch((error: unknown) => { console.error(error) })
+-    if (!quitting) void updateSchedule.check().catch((error: unknown) => { console.error(error) })
++    if (!quitting) {
++      if (linuxAutoUpdater) void linuxBackgroundCheck()
++      else void updateSchedule.check().catch((error: unknown) => { console.error(error) })
++    }
+   }
+   powerMonitor.on('resume', automaticCheck)
+   app.on('will-quit', () => {
+@@ -1287,9 +1413,9 @@ async function main(): Promise<void> {
+       { role: 'unhide', label: currentDesktopLocale().messages.showAllApplications }, { type: 'separator' }]
+     : []
+   const applicationItems = (): MenuItemConstructorOptions[] => [
+-    // Windows has no system About panel; Electron's fallback is a plain
+-    // message box, so the shell shows its own dimmed dialog instead.
+-    process.platform === 'win32'
++    // Windows and Linux have no system About panel; Electron's fallback is a
++    // plain message box, so the shell shows its own dimmed dialog instead.
++    process.platform === 'win32' || process.platform === 'linux'
+       ? { label: currentDesktopLocale().messages.aboutMenu,
+         click: () => { void showAbout().catch((error: unknown) => { console.error(error) }) } }
+       : { label: currentDesktopLocale().messages.aboutMenu, role: 'about' },
+@@ -1298,7 +1424,7 @@ async function main(): Promise<void> {
+       enteredWorkspace && !isMandatory(), () => { focusPrimaryWindow() }),
+     { type: 'separator' },
+     { label: currentDesktopLocale().messages.checkUpdatesMenu, click: () => { void openUpdatePrompt(true) } },
+-    ...process.platform === 'darwin' || process.platform === 'win32'
++    ...process.platform === 'darwin' || process.platform === 'win32' || process.platform === 'linux'
+       ? [{ label: currentDesktopLocale().messages.cliCommandMenu, click: () => { void commandManager.show() } }] : [],
+     { type: 'separator' },
+     ...development ? [
+@@ -1313,7 +1439,7 @@ async function main(): Promise<void> {
+     { type: 'separator' },
+     ...hideCommands,
+     { role: 'quit', ...(darwin ? { label: currentDesktopLocale().messages.quitApplication }
+-      : process.platform === 'win32' ? { label: currentDesktopLocale().messages.exitApplication } : {}) },
++      : process.platform === 'win32' || process.platform === 'linux' ? { label: currentDesktopLocale().messages.exitApplication } : {}) },
+   ]
+   const devToolsF12Shortcut: MenuItemConstructorOptions = { role: 'toggleDevTools', visible: false, accelerator: 'F12' }
+   const windowsDevToolsShortcuts: MenuItemConstructorOptions[] = [
+@@ -1321,7 +1447,7 @@ async function main(): Promise<void> {
+     devToolsF12Shortcut,
+   ]
+   const refreshApplicationMenu = (): void => {
+-    Menu.setApplicationMenu(Menu.buildFromTemplate(process.platform === 'win32'
++    Menu.setApplicationMenu(Menu.buildFromTemplate(process.platform === 'win32' || process.platform === 'linux'
+       ? windowsDevToolsShortcuts : [{
+         label: darwin ? app.name : currentDesktopLocale().messages.application,
+         submenu: [...applicationItems(), devToolsF12Shortcut],
+@@ -1329,15 +1455,20 @@ async function main(): Promise<void> {
+     tray?.relabel()
+   }
+   refreshApplicationMenu()
+-  const trayIconPath = development ? join(app.getAppPath(), 'resources', 'tray-windows.ico') : join(process.resourcesPath, 'tray.ico')
+-  if (process.platform === 'win32') {
++  const trayIconPath = process.platform === 'linux'
++    ? (development ? join(app.getAppPath(), 'resources', 'icon.png') : join(process.resourcesPath, 'icon.png'))
++    : (development ? join(app.getAppPath(), 'resources', 'tray-windows.ico') : join(process.resourcesPath, 'tray.ico'))
++  if (process.platform === 'win32' || process.platform === 'linux') {
+     // The tray is the way back to a hidden window; without it, relaunching the application still focuses it.
+     try {
+       tray = new DesktopTray({ iconPath: trayIconPath, locale: currentDesktopLocale,
+         open: () => { focusPrimaryWindow() }, quit: () => { app.quit() } })
+     } catch (error) { console.warn('desktop tray: unavailable', error) }
+   }
+-  const backgroundNotice = process.platform === 'win32'
++  // The first-close notice promises that the window can be reopened from the tray.
++  // If no tray could be registered on Linux (for example stock GNOME without an
++  // AppIndicator extension), closing quits normally instead of hiding an unreachable window.
++  const backgroundNotice = process.platform === 'win32' || (process.platform === 'linux' && tray !== undefined)
+     ? new DesktopBackgroundNotice({ markerPath: join(app.getPath('userData'), 'background-close-confirmed'),
+       locale: () => locale, show: ordinaryMessageBox, focus: () => { updateDialog.focus() } })
+     : undefined
+@@ -1354,7 +1485,7 @@ async function main(): Promise<void> {
+     ...(process.platform === 'win32' ? { icon: nativeImage.createFromPath(trayIconPath) } : {}),
+   })
+ 
+-  if (process.platform === 'win32') {
++  if (process.platform === 'win32' || process.platform === 'linux') {
+     ipcMain.handle(DESKTOP_IPC.windowsMenu, (event, name: unknown, x: unknown, y: unknown) => {
+       assertDesktopSender(event, ['app'])
+       if (mainWindow === undefined || event.sender !== mainWindow.webContents
+@@ -1417,6 +1548,8 @@ async function main(): Promise<void> {
+     // Closing hides: the page and the Host keep running, and the next show resumes the same document.
+     window.on('close', (event) => {
+       if (quitting || shellInstallerOwnsQuit || sessionEnding) return
++      // Without a tray there is no way back to a hidden window; let the close quit instead.
++      if (process.platform === 'linux' && tray === undefined) return
+       event.preventDefault()
+       if (updateDialog.isOpen) { updateDialog.focus(); return }
+       const hide = (): void => {
+@@ -1471,7 +1604,7 @@ async function main(): Promise<void> {
+     const window = mainWindow ?? createMainWindow()
+     await navigateMain(applicationUrl)
+     if (isQuitting() || recovery.active || window.isDestroyed()) return
+-    if (process.platform === 'win32') window.setBackgroundColor(chromeFallbackFill())
++    if (process.platform === 'win32' || process.platform === 'linux') window.setBackgroundColor(chromeFallbackFill())
+     if (activate) window.show()
+     else window.showInactive()
+     const wasInWorkspace = enteredWorkspace
+diff --git a/apps/desktop/src/preload-platform.ts b/apps/desktop/src/preload-platform.ts
+index 1e197b0c76..c9fc52567f 100644
+--- a/apps/desktop/src/preload-platform.ts
++++ b/apps/desktop/src/preload-platform.ts
+@@ -17,13 +17,13 @@ export function markDocumentPlatform(): void {
+ }
+ 
+ /**
+- * Mirrors the window's macOS and Windows fullscreen state onto `<html data-fullscreen>` so
++ * Mirrors the window's macOS, Windows, and Linux fullscreen state onto `<html data-fullscreen>` so
+  * CSS drops the clearance for hidden native window controls. The main
+  * process sends the state on every transition and after each load.
+  */
+ export function syncWindowFullscreen(): void {
+-  // The main process sends this IPC only on macOS and Windows; other platforms need no listener.
+-  if (process.platform !== 'darwin' && process.platform !== 'win32') return
++  // The main process sends this IPC on macOS, Windows, and Linux; other platforms need no listener.
++  if (process.platform !== 'darwin' && process.platform !== 'win32' && process.platform !== 'linux') return
+   ipcRenderer.on(DESKTOP_IPC.windowFullscreen, (_event, fullscreen: boolean) => {
+     const root = document.documentElement as HTMLElement | null
+     if (root === null) return
+diff --git a/apps/desktop/src/preload-windows.ts b/apps/desktop/src/preload-windows.ts
+index 5b9ed75661..093996ef03 100644
+--- a/apps/desktop/src/preload-windows.ts
++++ b/apps/desktop/src/preload-windows.ts
+@@ -4,9 +4,9 @@ import { ipcRenderer } from 'electron'
+ import { DESKTOP_IPC } from './ipc.ts'
+ import { installWindowsMenu } from './preload-menu.ts'
+ 
+-/** Install the Windows-only titlebar marker and observe application language and palette changes. */
++/** Install the Windows-style titlebar marker (also used on Linux for parity) and observe application language and palette changes. */
+ export function syncWindowsAppearance(): void {
+-  if (process.platform !== 'win32') return
++  if (process.platform !== 'win32' && process.platform !== 'linux') return
+   const mark = (): void => {
+     const root = document.documentElement
+     root.dataset.windowsTitlebar = ''
+diff --git a/apps/desktop/src/project-manager.ts b/apps/desktop/src/project-manager.ts
+index e8e7d5affe..5076331e13 100644
+--- a/apps/desktop/src/project-manager.ts
++++ b/apps/desktop/src/project-manager.ts
+@@ -9,6 +9,7 @@ import {
+   realpathSync,
+   closeSync,
+   readFileSync,
++  symlinkSync,
+   unlinkSync,
+   writeFileSync,
+   writeSync,
+@@ -22,12 +23,15 @@ import {
+ import type { DesktopPaths } from './paths.ts'
+ import type { DesktopRelease } from './release.ts'
+ import { readDesktopRuntime } from './runtime-tree.ts'
+-import { initProfile, readProfileManifest, writeProfileBundles, removeLinkProjections, sanitizeProfile } from '@deepseek-ai/dsh-app-boot'
++import { initProfile, readProfileManifest, writeProfileManifest, writeProfileBundles, removeLinkProjections, sanitizeProfile } from '@deepseek-ai/dsh-app-boot'
+ import { PROFILE_TEMPLATES, type ProfileTemplate } from '@deepseek-ai/dsh-official-bundles'
+ 
+ const PROJECT_NAME = '@deepseek-ai/dsh-desktop-runtime'
+ const DSH_PACKAGE = '@deepseek-ai/dsh'
+ const CORE_BUILD_PACKAGE = '@deepseek-ai/dsh-subprocess-local'
++/** Linux Computer Use bundle carried by the .deb under /usr/lib/deepseek-harness. */
++const LINUX_CUA_PLUGIN = 'dsh-plugin-linux-computer-use'
++const LINUX_CUA_PLUGIN_DIR = '/usr/lib/deepseek-harness/linux-cua-plugin'
+ const WEB_PROFILE = PROFILE_TEMPLATES.web as ProfileTemplate
+ const DESKTOP_BUNDLES = [...WEB_PROFILE.bundles, DESKTOP_HOST_PACKAGE]
+ const WORKSPACE_SETTINGS = 'nodeLinker: hoisted\nautoInstallPeers: false\n'
+@@ -173,11 +177,45 @@ export function createDevelopmentProjectMetadata(projectDir: string, release: De
+ /** Initialize the desktop profile and retain its private bundle in existing compositions. */
+ export function createPluginProfile(projectDir: string): void {
+   initProfile(projectDir, DESKTOP_BUNDLES)
+-  const manifest = readProfileManifest('dsh', projectDir)
++  let manifest = readProfileManifest('dsh', projectDir)
++  let manifestDirty = false
++  // Register the packaged Linux Computer Use bundle once per profile as an
++  // installed but opt-in plugin (off by default, like Computer Use on Windows).
++  // The bundle stays available offline and never blocks a fresh profile when
++  // the package does not carry it.
++  if (process.platform === 'linux' && existsSync(LINUX_CUA_PLUGIN_DIR)) {
++    const seeded = join(projectDir, '.linux-cua-seeded')
++    if (!existsSync(seeded)) {
++      const dependencies = manifest.dependencies ?? {}
++      if (dependencies[LINUX_CUA_PLUGIN] === undefined) {
++        manifest = { ...manifest, dependencies: { ...dependencies, [LINUX_CUA_PLUGIN]: `file:${LINUX_CUA_PLUGIN_DIR}` } }
++        manifestDirty = true
++      }
++      const modules = join(projectDir, 'node_modules')
++      mkdirSync(modules, { recursive: true })
++      const link = join(modules, LINUX_CUA_PLUGIN)
++      let present = false
++      try {
++        if (existsSync(link)) present = true
++        else { lstatSync(link); unlinkSync(link) }
++      } catch { /* no existing entry */ }
++      if (!present) {
++        try { symlinkSync(LINUX_CUA_PLUGIN_DIR, link, 'dir') } catch (error) {
++          console.warn('desktop profile: could not link Linux Computer Use bundle', error)
++        }
++      }
++      try { writeFileSync(seeded, '1\n', { mode: 0o600 }) } catch (error) {
++        console.warn('desktop profile: could not record Linux Computer Use seed', error)
++      }
++    }
++  }
+   const bundles = manifest.dsh?.profile?.bundles ?? []
+-  if (bundles.includes(DESKTOP_HOST_PACKAGE)) return
+-  const hostIndex = bundles.findLastIndex(name => WEB_PROFILE.bundles.includes(name)) + 1
+-  writeProfileBundles(projectDir, manifest, [
+-    ...bundles.slice(0, hostIndex), DESKTOP_HOST_PACKAGE, ...bundles.slice(hostIndex),
+-  ])
++  if (!bundles.includes(DESKTOP_HOST_PACKAGE)) {
++    const hostIndex = bundles.findLastIndex(name => WEB_PROFILE.bundles.includes(name)) + 1
++    writeProfileBundles(projectDir, manifest, [
++      ...bundles.slice(0, hostIndex), DESKTOP_HOST_PACKAGE, ...bundles.slice(hostIndex),
++    ])
++    manifestDirty = false
++  }
++  if (manifestDirty) writeProfileManifest(projectDir, manifest)
+ }
+diff --git a/apps/desktop/src/update-attention.ts b/apps/desktop/src/update-attention.ts
+index 9d3c2335b6..7c97b636e6 100644
+--- a/apps/desktop/src/update-attention.ts
++++ b/apps/desktop/src/update-attention.ts
+@@ -31,11 +31,13 @@ export class DesktopUpdateAttention {
+     this.stop = () => {
+       parent.off('focus', clear)
+       modal.off('focus', clear)
+-      if (this.platform === 'win32' && !parent.isDestroyed()) parent.flashFrame(false)
++      // Windows taskbar flashing; Electron also exposes flashFrame on Linux
++      // (urgency hint; supported by X11 and some Wayland taskbars).
++      if ((this.platform === 'win32' || this.platform === 'linux') && !parent.isDestroyed()) parent.flashFrame(false)
+       if (bounce !== undefined) app.dock?.cancelBounce(bounce)
+     }
+     try {
+-      if (this.platform === 'win32') parent.flashFrame(true)
++      if (this.platform === 'win32' || this.platform === 'linux') parent.flashFrame(true)
+       if (this.platform === 'darwin') bounce = app.dock?.bounce('informational')
+     } catch (error) { console.warn('desktop update: attention unavailable', error) }
+     try {
+diff --git a/apps/desktop/src/update-overlay.ts b/apps/desktop/src/update-overlay.ts
+index 0de12469a8..0967823bf4 100644
+--- a/apps/desktop/src/update-overlay.ts
++++ b/apps/desktop/src/update-overlay.ts
+@@ -48,7 +48,9 @@ export class DesktopUpdateOverlays {
+     input.active++; input.revision++
+     const resize = (): void => {
+       const { width, height } = parent.getContentBounds()
+-      const top = process.platform === 'win32' ? WINDOWS_TITLEBAR_HEIGHT : 0
++      // Linux uses the same hidden caption as Windows; keep the caption operable
++      // and position shell overlays below it on both platforms.
++      const top = process.platform === 'win32' || process.platform === 'linux' ? WINDOWS_TITLEBAR_HEIGHT : 0
+       view.setBounds({ x: 0, y: top, width, height: Math.max(0, height - top) })
+     }
+     const focus = (): void => {
+diff --git a/apps/desktop/src/welcome-window.ts b/apps/desktop/src/welcome-window.ts
+index 61fda9e36a..19ae1ba38a 100644
+--- a/apps/desktop/src/welcome-window.ts
++++ b/apps/desktop/src/welcome-window.ts
+@@ -3,7 +3,7 @@ import type { SignInAttemptId } from '@deepseek-ai/dsh-deepseek-account/types'
+ 
+ import { join } from 'node:path'
+ import { fileURLToPath } from 'node:url'
+-import { app, BrowserWindow, ipcMain, type BrowserWindowConstructorOptions, type IpcMainInvokeEvent } from 'electron'
++import { app, BrowserWindow, ipcMain, nativeTheme, type BrowserWindowConstructorOptions, type IpcMainInvokeEvent } from 'electron'
+ import type { DesktopLocale } from './locale.ts'
+ import { WELCOME_IPC, type WelcomeOperations } from './welcome-api.ts'
+ 
+@@ -14,6 +14,8 @@ import { WELCOME_IPC, type WelcomeOperations } from './welcome-api.ts'
+  * @returns sandboxed window options with a locale-only preload.
+  */
+ export function welcomeWindowOptions(platform: NodeJS.Platform, locale: DesktopLocale): BrowserWindowConstructorOptions {
++  const dark = nativeTheme.shouldUseDarkColors
++  const linuxTint = dark ? '#18191c' : '#f7f8fa'
+   return {
+     width: 600,
+     height: 700,
+@@ -24,17 +26,23 @@ export function welcomeWindowOptions(platform: NodeJS.Platform, locale: DesktopL
+     fullscreenable: false,
+     show: false,
+     title: locale.messages.welcomeTitle,
+-    backgroundColor: platform === 'darwin' || platform === 'win32' ? '#00000000' : '#FFFFFF',
++    backgroundColor: platform === 'darwin' || platform === 'win32' ? '#00000000' : linuxTint,
+     ...(platform === 'darwin' ? {
+       titleBarStyle: 'hidden',
+       trafficLightPosition: { x: 21, y: 21 },
+       vibrancy: 'menu',
+       visualEffectState: 'active',
+     } as const : {}),
+-    ...(platform === 'win32' ? {
++    // Linux uses the same hidden caption and overlay controls as Windows so the
++    // first-run window matches the Windows desktop presentation.
++    ...(platform === 'win32' || platform === 'linux' ? {
+       titleBarStyle: 'hidden',
+-      titleBarOverlay: { color: '#00000000', symbolColor: '#0F1115', height: 42 },
+-      backgroundMaterial: 'acrylic',
++      titleBarOverlay: {
++        color: platform === 'win32' ? '#00000000' : linuxTint,
++        symbolColor: platform === 'win32' ? '#0F1115' : (dark ? '#f9fafb' : '#0F1115'),
++        height: 42,
++      },
++      ...(platform === 'win32' ? { backgroundMaterial: 'acrylic' } : {}),
+     } as const : {}),
+     webPreferences: {
+       preload: fileURLToPath(new URL('./preload-welcome.cjs', import.meta.url)),
+diff --git a/packages/client/shortcuts/src/client/index.ts b/packages/client/shortcuts/src/client/index.ts
+index 51e10c9e8f..98b39a951c 100644
+--- a/packages/client/shortcuts/src/client/index.ts
++++ b/packages/client/shortcuts/src/client/index.ts
+@@ -49,13 +49,17 @@ export default class ShortcutsService extends Service implements Shortcuts {
+    */
+   constructor(ctx: Context, config: SyncedConfig<ShortcutsConfig>) {
+     const environment = detectEnvironment(document, navigator)
++    // Linux Desktop mirrors the Windows shortcut runtime: the same profile, keycaps,
++    // chord recording, terminal/modal priority, and native keyboard routing.
++    const platform = environment.runtime === 'desktop' && environment.platform === 'linux'
++      ? 'windows' as const : environment.platform
+     const keyboard = environment.runtime === 'desktop'
+       ? (window as Window & { dshDesktop?: { keyboard?: DesktopKeyboardApi } }).dshDesktop?.keyboard : undefined
+     if (environment.runtime === 'desktop' && keyboard === undefined) throw new Error('Desktop keyboard bridge unavailable')
+     super(ctx, 'shortcuts')
+     this.keyboard = keyboard
+     this.runtime = environment.runtime
+-    this.platform = environment.platform
++    this.platform = platform
+     this.stopSequence = config.stopSequenceMs
+     this.registry = new ShortcutRegistry(this.runtime, this.platform, initialShortcutConfig())
+     this.catalog = this.registry.catalog
+diff --git a/packages/util/native-command/src/path-opener.ts b/packages/util/native-command/src/path-opener.ts
+index abd9bcba42..1f0c1e2b7a 100644
+--- a/packages/util/native-command/src/path-opener.ts
++++ b/packages/util/native-command/src/path-opener.ts
+@@ -301,6 +301,20 @@ export async function revealNativePath(
+     return
+   }
+   if (manager === 'directory') {
++    // Windows Explorer and macOS Finder select the item; ask the freedesktop
++    // file manager to do the same before falling back to opening its parent.
++    // Unit tests inject `run`, so this real-desktop probe never changes their calls.
++    if (internals.run === undefined) {
++      try {
++        await run('gdbus', ['call', '--session', '--dest', 'org.freedesktop.FileManager1',
++          '--object-path', '/org/freedesktop/FileManager1', '--method',
++          'org.freedesktop.FileManager1.ShowItems', JSON.stringify([pathToFileURL(path).href]), ''], signal, 'hidden')
++        signal.throwIfAborted()
++        return
++      } catch (error) {
++        if (signal.aborted) throw error
++      }
++    }
+     await run('xdg-open', [dirname(path)], signal, 'hidden')
+     return
+   }
